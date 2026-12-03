@@ -1,0 +1,88 @@
+# QuasarAPI — конфигурация шлюза.
+# ${VAR} подставляется из окружения (.env загружается автоматически).
+# Изменения подхватываются в `npm run dev`; в проде нужен рестарт.
+
+server:
+  host: 127.0.0.1
+  port: 8787
+  # Базовый префикс для OpenAI-совместимых маршрутов. Клиенты указывают
+  # base_url = http://host:port/v1 (или /api/v1, если поставить prefix: /api/v1)
+  prefix: /v1
+
+database: ./data/quasar.db
+adminToken: ${QUASAR_ADMIN_TOKEN}
+
+routing:
+  # Сколько каналов максимум пробовать на один запрос
+  maxAttempts: 3
+  # HTTP-статусы upstream, при которых пробуем следующий канал
+  retryOnStatus: [408, 409, 425, 429, 500, 502, 503, 504, 529]
+  circuitBreaker:
+    failures: 3        # после N подряд «ретраебельных» ошибок канал отключается
+    cooldownSec: 60    # ... на это количество секунд
+  requestTimeoutSec: 300
+
+# ---------------------------------------------------------------------------
+# Каналы (upstream-провайдеры). Порядок и priority определяют маршрут:
+# сначала каналы с меньшим priority, затем в порядке конфига.
+# models — список glob-шаблонов имён моделей, которые канал умеет обслуживать.
+# ---------------------------------------------------------------------------
+channels:
+  # OpenRouter: один OpenAI-совместимый endpoint с сотнями моделей.
+  # Удобный «канал по умолчанию» для всех моделей.
+  - id: openrouter
+    type: openai
+    baseUrl: https://openrouter.ai/api/v1
+    apiKey: ${OPENROUTER_API_KEY}
+    models: ["*"]
+    priority: 10
+    discoverModels: true          # подтягивать каталог /models для /v1/models
+    headers:
+      HTTP-Referer: https://github.com/your/quasar-api
+      X-Title: QuasarAPI
+
+  # Anthropic Claude напрямую (формат Messages API)
+  - id: anthropic
+    type: anthropic
+    baseUrl: https://api.anthropic.com
+    apiKey: ${ANTHROPIC_API_KEY}
+    models: ["anthropic/*", "claude*"]
+    priority: 1
+
+  # Google Gemini напрямую (generateContent API)
+  - id: gemini
+    type: gemini
+    baseUrl: https://generativelanguage.googleapis.com
+    apiKey: ${GEMINI_API_KEY}
+    models: ["google/*", "gemini*"]
+    priority: 1
+
+  # Пример: локальный vLLM / LiteLLM / любой OpenAI-совместимый сервер
+  - id: local
+    type: openai
+    baseUrl: http://127.0.0.1:8000/v1
+    apiKey: ${CUSTOM_OPENAI_API_KEY}
+    models: ["local/*"]
+    priority: 1
+    enabled: false
+    # Подмена имени модели для этого канала: публичное -> upstream
+    modelMap:
+      "local/qwen": "Qwen/Qwen3-32B"
+
+# ---------------------------------------------------------------------------
+# Алиасы моделей: публичное имя -> upstream-имя (до применения modelMap канала).
+# ---------------------------------------------------------------------------
+modelAliases:
+  "claude-sonnet": "anthropic/claude-sonnet-4.5"
+  "claude-haiku": "anthropic/claude-haiku-4.5"
+  "gemini-flash": "google/gemini-2.5-flash"
+  "deepseek": "deepseek/deepseek-chat"
+
+# Цены за 1 000 000 токенов в USD — только для статистики в /admin/usage.
+pricing:
+  "openai/gpt-4o": { prompt: 2.5, completion: 10.0 }
+  "openai/gpt-4o-mini": { prompt: 0.15, completion: 0.6 }
+  "anthropic/claude-sonnet-4.5": { prompt: 3.0, completion: 15.0 }
+  "anthropic/claude-haiku-4.5": { prompt: 1.0, completion: 5.0 }
+  "google/gemini-2.5-flash": { prompt: 0.3, completion: 2.5 }
+  "deepseek/deepseek-chat": { prompt: 0.27, completion: 1.1 }

@@ -1,0 +1,48 @@
+# Конфигурация для smoke-теста (scripts/smoke.mjs). Не для продакшена.
+server:
+  host: 127.0.0.1
+  port: 18081
+  prefix: /v1
+
+database: ./data/smoke.db
+adminToken: smoke-admin
+
+routing:
+  maxAttempts: 3
+  retryOnStatus: [429, 500, 502, 503, 504]
+  circuitBreaker:
+    failures: 3
+    cooldownSec: 60
+  requestTimeoutSec: 10
+
+channels:
+  # Первый по приоритету; мок отвечает 500 для fb-model с этим ключом -> должен сработать fallback на "good".
+  - id: primary
+    type: openai
+    baseUrl: http://127.0.0.1:18080/v1
+    apiKey: primary-key
+    models: ["fb-model", "gpt-test", "bad-req"]
+    priority: 1
+  - id: good
+    type: openai
+    baseUrl: http://127.0.0.1:18080/v1
+    apiKey: good-key
+    models: ["fb-model", "gpt-test", "bad-req"]
+    priority: 2
+    discoverModels: true
+  - id: claude
+    type: anthropic
+    baseUrl: http://127.0.0.1:18080
+    apiKey: claude-key
+    models: ["claude-*", "claude-test"]
+  - id: gemini
+    type: gemini
+    baseUrl: http://127.0.0.1:18080
+    apiKey: gemini-key
+    models: ["gemini-*", "gemini-test"]
+
+modelAliases:
+  "gpt": "gpt-test"
+
+pricing:
+  "gpt-test": { prompt: 1.0, completion: 2.0 }
