@@ -68,9 +68,10 @@ export const openaiProvider: Provider = {
   },
 
   async listModels(channel, timeoutMs): Promise<string[]> {
-    const res = await fetchWithTimeout(`${channel.baseUrl}/models`, { headers: headers(channel) }, timeoutMs);
+    const res = await fetchWithTimeout(`${channel.baseUrl}/models`, { headers: headers(channel), redirect: 'error' }, timeoutMs);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as { data?: Array<{ id: string }> };
-    return (json.data ?? []).map((m) => m.id).filter(Boolean);
+    if (!Array.isArray(json.data)) throw new Error('Invalid model list');
+    return json.data.map((m) => m.id).filter(id => typeof id === 'string' && !!id);
   },
 };

@@ -336,6 +336,17 @@ function headers(channel: { apiKey: string; headers?: Record<string, string> }):
 }
 
 export const anthropicProvider: Provider = {
+  async listModels(channel, timeoutMs) {
+    const ids:string[]=[];let after='';const started=Date.now();
+    for(let page=0;page<50;page++){
+      const url=new URL(channel.baseUrl.replace(/\/$/,'')+'/v1/models');url.searchParams.set('limit','100');if(after)url.searchParams.set('after_id',after);
+      const remaining=timeoutMs-(Date.now()-started);if(remaining<=0)throw Error('timeout');
+      const res=await fetchWithTimeout(url.toString(),{headers:headers(channel),redirect:'error'},remaining);if(!res.ok)throw Error('HTTP '+res.status);
+      const data=await res.json() as {data?:Array<{id:string}>;has_more?:boolean;last_id?:string};if(!Array.isArray(data.data))throw Error('Invalid model list');
+      ids.push(...data.data.map(m=>m.id).filter(id=>typeof id==='string'));if(!data.has_more)return ids;
+      if(!data.last_id||data.last_id===after)throw Error('Invalid cursor');after=data.last_id;
+    }throw Error('Model list too large');
+  },
   async chat({ channel, model, body, signal, timeoutMs }: ProviderRequest): Promise<ProviderResult> {
     const payload = toAnthropicRequest(body, model);
     const res = await fetchWithTimeout(

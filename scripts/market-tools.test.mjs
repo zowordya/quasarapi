@@ -1,0 +1,11 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const sandbox={window:{},document:{addEventListener(){}}};
+vm.runInNewContext(fs.readFileSync(new URL('../public/ui.js',import.meta.url),'utf8'),sandbox);
+const {estimateCost,formatUsd,csvText}=sandbox.window.QuasarUI;
+test('cost uses separate input and output rates and request volume',()=>{const r=estimateCost({prompt:2,completion:8},{input:1000,output:500,requests:1000});assert.equal(r.perRequestUsd,.006);assert.equal(r.totalUsd,6);assert.equal(r.totalTokens,1500000)});
+test('missing rates stay unknown while explicit free pricing stays zero',()=>{for(const pricing of [null,{}, {prompt:2},{prompt:-1,completion:0},{prompt:'2',completion:0}])assert.equal(estimateCost(pricing,{input:0,output:500,requests:2}).totalUsd,null);assert.equal(estimateCost({prompt:0,completion:0},{input:1000,output:500,requests:2}).totalUsd,0)});
+test('workload rejects fractional, missing, negative and excessive counts',()=>{for(const change of [{input:NaN},{input:-1},{input:10000001},{output:1.2},{requests:0},{requests:1000001}])assert.equal(estimateCost(null,{input:1,output:1,requests:1,...change}).valid,false);assert.notEqual(formatUsd(.000001),'$0');assert.equal(formatUsd(null),'—')});
+test('CSV preserves quotes and lines and neutralizes spreadsheet formulas',()=>{const csv=csvText([['=HYPERLINK("x")',' @SUM(1)','safe,comma','line\nnext','"quoted"',-1]]);assert.ok(csv.startsWith('\uFEFF'));assert.ok(csv.includes('"\'=HYPERLINK(""x"")"'));assert.ok(csv.includes('"\' @SUM(1)"'));assert.ok(csv.includes('"safe,comma"'));assert.ok(csv.includes('"line\nnext"'));assert.ok(csv.includes('"""quoted"""'));assert.ok(csv.endsWith('"\'-1"'))});

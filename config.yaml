@@ -10,7 +10,7 @@ server:
   prefix: /v1
 
 database: ./data/quasar.db
-adminToken: ${QUASAR_ADMIN_TOKEN}
+adminToken: qwerty
 
 routing:
   # Сколько каналов максимум пробовать на один запрос
@@ -52,9 +52,10 @@ channels:
   # Google Gemini напрямую (generateContent API)
   - id: gemini
     type: gemini
+    geminiApi: interactions
     baseUrl: https://generativelanguage.googleapis.com
     apiKey: ${GEMINI_API_KEY}
-    models: ["google/*", "gemini*"]
+    models: ["google/*", "gemini*", "gemini-4-hydrogen"]
     priority: 1
 
   # Пример: локальный vLLM / LiteLLM / любой OpenAI-совместимый сервер
@@ -73,6 +74,9 @@ channels:
 # Алиасы моделей: публичное имя -> upstream-имя (до применения modelMap канала).
 # ---------------------------------------------------------------------------
 modelAliases:
+  "gemini-4-hydrogen": "google/gemini-4-hydrogen"
+  "gemini": "google/gemini-4-hydrogen"
+  "gemini-hydrogen": "google/gemini-4-hydrogen"
   "claude-sonnet": "anthropic/claude-sonnet-4.5"
   "claude-haiku": "anthropic/claude-haiku-4.5"
   "gemini-flash": "google/gemini-2.5-flash"
@@ -80,6 +84,7 @@ modelAliases:
 
 # Цены за 1 000 000 токенов в USD — только для статистики в /admin/usage.
 pricing:
+  "google/gemini-4-hydrogen": { prompt: 1.5, completion: 7.5 }
   "openai/gpt-4o": { prompt: 2.5, completion: 10.0 }
   "openai/gpt-4o-mini": { prompt: 0.15, completion: 0.6 }
   "anthropic/claude-sonnet-4.5": { prompt: 3.0, completion: 15.0 }

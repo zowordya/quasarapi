@@ -53,7 +53,7 @@ export interface ProviderErrorBody {
 export type ProviderResult =
   | { ok: true; status: number; stream: ReadableStream<Uint8Array>; contentType: string; usage?: Usage }
   | { ok: true; status: number; json: Record<string, unknown>; usage?: Usage }
-  | { ok: false; status: number; error: ProviderErrorBody; raw?: string };
+  | { ok: false; status: number; error: ProviderErrorBody; raw?: string; usage?: Usage };
 
 export interface Provider {
   /** Выполнить chat-запрос и нормализовать ответ к формату OpenAI. */

@@ -26,7 +26,11 @@ export function matchesGlob(patterns: string[], value: string): boolean {
 }
 
 export function upstreamModelName(channel: ChannelConfig, model: string): string {
-  return channel.modelMap?.[model] ?? model;
+  const mapped = channel.modelMap?.[model];
+  if (mapped) return mapped;
+  if (channel.type === "anthropic") return model.replace(/^anthropic\//, "");
+  if (channel.type === "gemini") return model.replace(/^google\//, "");
+  return model;
 }
 
 interface BreakerState {
@@ -40,12 +44,13 @@ export class Router {
 
   constructor(private readonly cfg: AppConfig) {}
 
-  resolve(publicModel: string): ResolvedModel {
+  resolve(publicModel: string, allowedChannels: string[] | null = null): ResolvedModel {
     const model = this.cfg.modelAliases[publicModel] ?? publicModel;
     const matched: ChannelConfig[] = [];
     const skipped: Array<{ id: string; reason: string }> = [];
 
     for (const ch of this.cfg.channels) {
+      if (allowedChannels !== null && !allowedChannels.includes(ch.id)) continue;
       if (!matchesGlob(ch.models, model)) continue;
       if (!ch.enabled) { skipped.push({ id: ch.id, reason: "disabled in config" }); continue; }
       if (!ch.apiKey) { skipped.push({ id: ch.id, reason: "apiKey is empty" }); continue; }
@@ -81,7 +86,7 @@ export class Router {
         out.push({ model: p, channel: ch });
       }
     }
-    for (const alias of Object.keys(this.cfg.modelAliases)) out.push({ model: alias, channel: this.cfg.channels[0] });
+    for (const alias of Object.keys(this.cfg.modelAliases)) { const channel=this.resolve(alias).channels[0]; if(channel) out.push({ model: alias, channel }); }
     return out;
   }
 

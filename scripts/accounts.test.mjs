@@ -1,0 +1,142 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Fastify from 'fastify';
+import { Store } from '../dist/db.js';
+import { Accounts } from '../dist/accounts.js';
+import { ApiError } from '../dist/errors.js';
+import { registerAuth } from '../dist/auth.js';
+import { registerAccountRoutes } from '../dist/routes/account.js';
+import { registerAdminRoutes } from '../dist/routes/admin.js';
+import { registerChatRoute } from '../dist/routes/chat.js';
+import { ModelCatalog, registerModelsRoutes } from '../dist/routes/models.js';
+import { Router } from '../dist/router.js';
+import { providers } from '../dist/providers/index.js';
+import { downloadImage } from '../dist/images.js';
+
+test('quota and access requests: scoped, authenticated, idempotent and manually reviewed', async () => {
+ const store = new Store(':memory:'), accounts = new Accounts(store), app = Fastify();
+ const cfg = {server:{host:'127.0.0.1',port:8787,prefix:'/v1'},database:':memory:',adminToken:'test-admin',channels:[],modelAliases:{},pricing:{},routing:{maxAttempts:1,retryOnStatus:[500],circuitBreaker:{failures:3,cooldownSec:60},requestTimeoutSec:2}};
+ const router = new Router(cfg), catalog = new ModelCatalog(cfg,router);
+ app.setErrorHandler((e,req,reply)=>reply.code(e instanceof ApiError?e.status:e.statusCode||500).send(e instanceof ApiError?e.toBody():{error:{message:e.message}}));
+ registerAuth(app,cfg,store,accounts);registerAccountRoutes(app,cfg,accounts,catalog,router);
+ const a=accounts.create('request-a@example.test',null,100),b=accounts.create('request-b@example.test',null,100),admin=accounts.create('reviewer@example.test',null,0,'admin');
+ const session=u=>{const s=accounts.newSession(u.id);return {cookie:'quasar_session='+s.token,'x-quasar-client':'1','x-csrf-token':s.csrf}};
+ const ah=session(a),bh=session(b),adminh=session(admin);
+ const request=(url,method='GET',payload,headers={})=>app.inject({url,method,...(payload===undefined?{}:{payload}),headers});
+ try {
+  assert.equal((await request('/account/quota-requests')).statusCode,401);
+  assert.equal((await request('/account/quota-requests','POST',{requestedTokens:1000}, {...ah,'x-csrf-token':'bad'})).statusCode,403);
+  for(const requestedTokens of [0,-1,1.2,1_000_000_001,'100'])assert.equal((await request('/account/quota-requests','POST',{requestedTokens},ah)).statusCode,400);
+  assert.equal((await request('/account/quota-requests','POST',{requestedTokens:1000,message:'x'.repeat(1001)},ah)).statusCode,400);
+  let r=await request('/account/quota-requests','POST',{requestedTokens:1000,message:'Need a larger service test'},ah);assert.equal(r.statusCode,201,r.body);const id=r.json().request.id;assert.equal(r.json().created,true);
+  r=await request('/account/quota-requests','POST',{requestedTokens:2000,message:'duplicate'},ah);assert.equal(r.statusCode,200);assert.equal(r.json().request.id,id);assert.equal(r.json().created,false);assert.equal(r.json().request.requestedTokens,1000);
+  assert.equal((await request('/account/quota-requests','GET',undefined,bh)).json().requests.length,0);
+  assert.equal((await request('/account/quota-requests','GET',undefined,ah)).json().requests.length,1);
+  assert.equal((await request('/admin/quota-requests','GET',undefined,ah)).statusCode,403);
+  assert.equal((await request('/admin/quota-requests/'+id,'PATCH',{status:'resolved'},ah)).statusCode,403);
+  r=await request('/admin/quota-requests','GET',undefined,adminh);assert.equal(r.statusCode,200);assert.equal(r.json().requests[0].email,a.email);
+  assert.equal((await request('/admin/quota-requests/'+id,'PATCH',{status:'granted'},adminh)).statusCode,400);
+  assert.equal((await request('/admin/quota-requests/'+id,'PATCH',{status:'resolved'}, {...adminh,'x-csrf-token':'bad'})).statusCode,403);
+  assert.equal((await request('/admin/quota-requests/'+id,'PATCH',{status:'resolved'},adminh)).statusCode,200);
+  assert.equal(accounts.user(a.id).quota,100,'resolving a request must never grant tokens');
+  assert.equal((await request('/account/quota-requests','GET',undefined,ah)).json().requests[0].status,'resolved');
+  assert.equal((await request('/admin/quota-requests','GET',undefined,adminh)).json().requests.length,0);
+  assert.equal((await request('/admin/quota-requests/'+id,'PATCH',{status:'declined'},adminh)).statusCode,404);
+  assert.equal((await request('/account/quota-requests','POST',{requestedTokens:2000},ah)).statusCode,201);
+  const invalid=await request('/auth/access-help','POST',{email:a.email,message:'Cannot sign in'});assert.equal(invalid.statusCode,403);
+  const publicHeaders={'x-quasar-client':'1'};
+  const known=await request('/auth/access-help','POST',{email:a.email,message:'Cannot sign in'},publicHeaders);
+  const unknown=await request('/auth/access-help','POST',{email:'unknown@example.test',message:'Cannot sign in'},publicHeaders);
+  assert.equal(known.statusCode,200,known.body);assert.deepEqual(known.json(),unknown.json());assert.deepEqual(known.json(),{ok:true});
+  assert.equal((await request('/admin/access-requests','GET',undefined,bh)).statusCode,403);
+  const access=(await request('/admin/access-requests','GET',undefined,adminh)).json().requests;assert.equal(access.length,2);
+  assert.equal((await request('/auth/access-help','POST',{email:a.email,message:'duplicate'},publicHeaders)).statusCode,200);
+  assert.equal((await request('/admin/access-requests','GET',undefined,adminh)).json().requests.length,2);
+  assert.equal((await request('/auth/access-help','POST',{email:a.email,message:'rate limited'},publicHeaders)).statusCode,429);
+  assert.equal((await request('/admin/access-requests/'+access[0].id,'PATCH',{status:'resolved'},adminh)).statusCode,200);
+  assert.equal(accounts.user(a.id).password_hash,null,'support request review cannot change credentials');
+ } finally {await app.close();store.close()}
+});
+
+test('account service: ownership, quotas, sessions, provider pool and OAuth',async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'quasar-accounts-'));const file=path.join(dir,'test.db');
+ const store=new Store(file),accounts=new Accounts(store);await accounts.seedAdmin();
+ const cfg={server:{host:'127.0.0.1',port:8787,prefix:'/v1'},database:file,adminToken:'legacy-admin',channels:[{id:'one',type:'openai',apiKey:'provider-secret-one',baseUrl:'https://example.com/v1',models:['model-a','model-b'],priority:1,enabled:true}],modelAliases:{alias:'model-a'},pricing:{'model-a':{prompt:1,completion:2}},routing:{maxAttempts:3,retryOnStatus:[500],circuitBreaker:{failures:3,cooldownSec:60},requestTimeoutSec:2}};
+ const router=new Router(cfg),catalog=new ModelCatalog(cfg,router),app=Fastify();
+ app.setErrorHandler((e,req,reply)=>reply.code(e instanceof ApiError?e.status:e.statusCode||500).send(e instanceof ApiError?e.toBody():{error:{message:e.message}}));
+ registerAuth(app,cfg,store,accounts);registerAccountRoutes(app,cfg,accounts,catalog,router);registerAdminRoutes(app,cfg,store,router);registerChatRoute(app,{cfg,store,router,accounts});registerModelsRoutes(app,cfg,catalog,accounts);
+ const original=providers.openai.chat;let providerCalls=0,mode='ok';
+ providers.openai.chat=async({channel})=>{providerCalls++;await new Promise(r=>setTimeout(r,25));if(mode==='fail')return {ok:false,status:500,error:{error:{message:'unavailable',type:'api_error',code:'500',param:null}}};if(mode==='stream-error')return {ok:true,status:200,stream:new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('data: {"usage":{"prompt_tokens":8,"completion_tokens":4}}\n\ndata: {"error":{"message":"failed"}}\n\ndata: [DONE]\n\n'));c.close()}}),contentType:'text/event-stream'};return {ok:true,status:200,json:{choices:[{message:{content:'ok'},finish_reason:'stop'}]},usage:{prompt_tokens:8,completion_tokens:4,total_tokens:12}}};
+ const request=(url,method='GET',payload,headers={})=>app.inject({url,method,...(payload===undefined?{}:{payload}),headers});
+ const signup=async email=>{const r=await request('/auth/register','POST',{email,password:'password123'},{'x-quasar-client':'1'});assert.equal(r.statusCode,201,r.body);return {data:r.json(),headers:{cookie:r.headers['set-cookie'].split(';')[0],'x-quasar-client':'1','x-csrf-token':r.json().csrf}}};
+ try{
+  assert.equal((await request('/public/models')).statusCode,200);
+  assert.equal((await request('/account/me')).statusCode,401);
+  assert.equal((await request('/auth/register','POST',{email:'bad',password:'x'},{'x-quasar-client':'1'})).statusCode,400);
+  const a=await signup('a@example.com'),b=await signup('b@example.com');assert.equal(a.data.user.remaining,10000);
+  assert.equal((await request('/auth/register','POST',{email:'a@example.com',password:'password123'},{'x-quasar-client':'1'})).statusCode,409);
+  assert.equal((await request('/auth/login','POST',{email:'a@example.com',password:'wrong'},{'x-quasar-client':'1'})).statusCode,401);
+  assert.equal((await request('/auth/login','POST',{email:'a@example.com',password:'password123'},{'x-quasar-client':'1',origin:'https://attacker.example'})).statusCode,403);
+  let r=await request('/auth/admin/login','POST',{email:'admin',password:'admin'},{'x-quasar-client':'1'});assert.equal(r.statusCode,200,r.body);const admin={cookie:r.headers['set-cookie'].split(';')[0],'x-quasar-client':'1','x-csrf-token':r.json().csrf};
+  assert.equal((await request('/admin/users','GET',undefined,a.headers)).statusCode,403);
+  assert.equal((await request('/%61dmin/users')).statusCode,401);
+  assert.equal((await request('/admin/users','GET',undefined,admin)).statusCode,200);
+  assert.equal((await request('/account/onboarding')).statusCode,401);
+  assert.equal((await request('/account/onboarding','GET',undefined,admin)).statusCode,403);
+  assert.deepEqual((await request('/account/onboarding','GET',undefined,a.headers)).json(),{accountCreated:true,activeKeys:0,hasSuccessfulRequest:false,firstSuccessfulAt:null});
+  r=await request('/account/keys','POST',{name:'project',models:['model-a']},a.headers);assert.equal(r.statusCode,201,r.body);const key=r.json();
+  r=await request('/account/keys','POST',{name:'second',models:['model-a']},a.headers);assert.equal(r.statusCode,201);const second=r.json();assert.equal(accounts.user(a.data.user.id).quota,10000);
+  const apiHeaders={authorization:'Bearer '+key.key};
+  assert.equal((await request('/account/onboarding','GET',undefined,a.headers)).json().activeKeys,2);
+  assert.equal((await request('/account/onboarding','GET',undefined,b.headers)).json().activeKeys,0);
+  assert.equal((await request('/account/keys/'+key.id,'DELETE',undefined,b.headers)).statusCode,404);
+  assert.equal((await request('/account/keys/'+key.id,'DELETE',undefined,{...a.headers,'x-csrf-token':'wrong'})).statusCode,403);
+  assert.ok(!(await request('/account/keys','GET',undefined,a.headers)).body.includes(key.key));
+  r=await request('/v1/models','GET',undefined,apiHeaders);assert.deepEqual(r.json().data.map(x=>x.id),['model-a']);
+  assert.equal((await request('/v1/chat/completions','POST',{model:'model-b',messages:[]},apiHeaders)).statusCode,403);
+  const payload={model:'model-a',messages:[{role:'user',content:'hi'}],max_tokens:16};
+  r=await request('/v1/chat/completions','POST',payload,apiHeaders);assert.equal(r.statusCode,200,r.body);assert.equal(accounts.user(a.data.user.id).spent,12);assert.equal(accounts.user(a.data.user.id).reserved,0);
+  const firstResponse=(await request('/account/onboarding','GET',undefined,a.headers)).json();assert.equal(firstResponse.hasSuccessfulRequest,true);assert.ok(firstResponse.firstSuccessfulAt>0);
+  assert.equal((await request('/account/onboarding','GET',undefined,b.headers)).json().hasSuccessfulRequest,false);
+  store.db.prepare('UPDATE usage SET ts=? WHERE key_id=?').run(Date.now()-40*86400000,key.id);
+  assert.equal((await request('/account/onboarding','GET',undefined,a.headers)).json().hasSuccessfulRequest,true);
+  store.db.prepare('UPDATE usage SET ts=? WHERE key_id=?').run(Date.now(),key.id);
+  accounts.updateUser(a.data.user.id,300,undefined);
+  const results=await Promise.all([request('/v1/chat/completions','POST',payload,apiHeaders),request('/v1/chat/completions','POST',payload,{authorization:'Bearer '+second.key})]);assert.deepEqual(results.map(r=>r.statusCode).sort(),[200,402]);assert.equal(accounts.user(a.data.user.id).spent,24);
+  accounts.updateUser(a.data.user.id,10000,undefined);mode='stream-error';r=await request('/v1/chat/completions','POST',{...payload,stream:true},apiHeaders);assert.equal(r.statusCode,200);assert.equal(accounts.user(a.data.user.id).spent,36);assert.equal(accounts.user(a.data.user.id).reserved,0);
+  mode='fail';r=await request('/v1/chat/completions','POST',payload,apiHeaders);assert.equal(r.statusCode,502);assert.equal(accounts.user(a.data.user.id).reserved,0);
+  r=await request('/account/analytics?days=7','GET',undefined,a.headers);assert.equal(r.statusCode,200);assert.ok(r.json().requests>=3);assert.equal((await request('/account/usage','GET',undefined,b.headers)).json().length,0);
+  assert.equal((await request('/account/config','PUT',{model:'model-a',maxTokens:256,temperature:0.5},a.headers)).statusCode,200);
+  assert.equal((await request('/account/config','GET',undefined,a.headers)).json().maxTokens,256);
+  r=await request('/admin/channels','POST',{id:'two',type:'openai',baseUrl:'https://example.com/v1',apiKey:'super-private-key',models:['model-a'],priority:0},admin);assert.equal(r.statusCode,201,r.body);
+  const raw=store.db.prepare('SELECT settings FROM channel_settings WHERE id=?').get('two').settings;assert.ok(raw.startsWith('enc:'));assert.ok(!raw.includes('super-private-key'));assert.ok(!(await request('/admin/channels','GET',undefined,admin)).body.includes('super-private-key'));
+  assert.equal((await request('/admin/models','PUT',{aliases:{public:'model-a'},pricing:{}},admin)).statusCode,200);
+  const modelList=await request('/admin/models','GET',undefined,admin);assert.equal(modelList.statusCode,200);assert.ok(modelList.json().models.some(m=>m.id==='public'&&m.upstream==='model-a'));assert.ok(!modelList.body.includes('super-private-key'));
+  // Admin channel checks must normalize provider prefixes and aliases just like real routing.
+  cfg.channels.push({id:'gemini-check',type:'gemini',apiKey:'test-only',baseUrl:'https://example.test',models:['google/gemini-test'],enabled:true,priority:1});
+  cfg.modelAliases['gemini-check-alias']='google/gemini-test';
+  const originalGemini=providers.gemini.chat;const checkedModels=[];
+  providers.gemini.chat=async input=>{checkedModels.push(input.model);assert.equal(input.body.model,'gemini-test');return {ok:true,status:200,json:{choices:[{message:{content:'ok'}}]}}};
+  try {
+   for(const body of [{},{model:'gemini-check-alias'}]){const check=await request('/admin/channels/gemini-check/test','POST',body,admin);assert.equal(check.statusCode,200);assert.equal(check.json().ok,true,check.body)}
+   assert.deepEqual(checkedModels,['gemini-test','gemini-test']);
+   assert.equal((await request('/admin/channels/gemini-check/test','POST',{model:42},admin)).statusCode,400);
+  } finally {providers.gemini.chat=originalGemini;cfg.channels.pop();delete cfg.modelAliases['gemini-check-alias']}
+  await assert.rejects(downloadImage('http://127.0.0.1/private',100));
+  assert.equal((await request('/auth/options')).json().google,false);
+  process.env.GOOGLE_CLIENT_ID='test-client';process.env.GOOGLE_CLIENT_SECRET='test-secret';process.env.QUASAR_PUBLIC_URL='http://localhost';
+  const originalFetch=globalThis.fetch;globalThis.fetch=async url=>new Response(JSON.stringify(String(url).includes('/token')?{access_token:'test-access'}:{sub:'google-user-one',email:'google@example.com',email_verified:true}),{status:200,headers:{'Content-Type':'application/json'}});
+  try {r=await request('/auth/google/start');assert.equal(r.statusCode,302);const state=new URL(r.headers.location).searchParams.get('state'),oauthCookie=r.headers['set-cookie'].split(';')[0];r=await request('/auth/google/callback?state='+state+'&code=test','GET',undefined,{cookie:oauthCookie});assert.equal(r.statusCode,302);assert.equal(r.headers.location,'/app');assert.ok(accounts.byGoogle('google-user-one'));assert.equal((await request('/auth/google/callback?state='+state+'&code=test','GET',undefined,{cookie:oauthCookie})).statusCode,400);} finally {globalThis.fetch=originalFetch;delete process.env.GOOGLE_CLIENT_ID;delete process.env.GOOGLE_CLIENT_SECRET;delete process.env.QUASAR_PUBLIC_URL;}
+  const rateKey='test-rate';accounts.rate(rateKey,1,10000);assert.throws(()=>accounts.rate(rateKey,1,10000),e=>e.status===429);
+  const stale=accounts.reserve(b.data.user.id,20,1);store.db.prepare('UPDATE reservations SET expires=0 WHERE id=?').run(stale);accounts.expireReservations();assert.equal(accounts.user(b.data.user.id).spent,20);assert.equal(accounts.user(b.data.user.id).reserved,0);
+  accounts.updateUser(a.data.user.id,undefined,true);assert.equal((await request('/v1/models','GET',undefined,apiHeaders)).statusCode,401);assert.equal((await request('/auth/session','GET',undefined,a.headers)).statusCode,401);
+  assert.equal((await request('/auth/logout','POST',{},b.headers)).statusCode,200);assert.equal((await request('/auth/session','GET',undefined,b.headers)).statusCode,401);
+  r=await request('/auth/login','POST',{email:'b@example.com',password:'password123'},{'x-quasar-client':'1'});assert.equal(r.statusCode,200);const expiredCookie=r.headers['set-cookie'].split(';')[0];store.db.prepare('UPDATE sessions SET expires=0 WHERE user_id=?').run(b.data.user.id);assert.equal((await request('/auth/session','GET',undefined,{cookie:expiredCookie})).statusCode,401);
+  assert.ok(providerCalls>=4);
+ } finally {providers.openai.chat=original;await app.close();store.close();}
+ const reopened=new Store(file);assert.ok(reopened.getChannelSettings().some(row=>row.settings.includes('super-private-key')));const persisted=new Accounts(reopened);assert.equal(persisted.byEmail('a@example.com').spent,36);reopened.close();
+ for(const name of fs.readdirSync(dir))fs.unlinkSync(path.join(dir,name));fs.rmdirSync(dir);
+});

@@ -237,7 +237,7 @@ async function main() {
     await new Promise((r) => setTimeout(r, 500));
     r = await fetch(`${API}/v1/models`, { headers: H });
     json = await r.json();
-    check("discovered models present", json.data?.some((m) => m.id === "discovered-model"));
+    check("unselected discovered models excluded", !json.data?.some((m) => m.id === "discovered-model"));
 
     // --- admin
     r = await fetch(`${API}/admin/summary?hours=1`, { headers: ADMIN });

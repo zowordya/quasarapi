@@ -1,8 +1,10 @@
+import type { Accounts } from "../accounts.js";
 import type { FastifyInstance } from "fastify";
 import type { AppConfig } from "../config.js";
 import { ApiError } from "../errors.js";
 import { providers } from "../providers/index.js";
 import type { Router } from "../router.js";
+import { matchesGlob } from "../router.js";
 
 interface ModelEntry {
   id: string;
@@ -13,7 +15,7 @@ interface ModelEntry {
 
 /** Каталог /v1/models: статические модели из config + обнаруженные у upstream (кэш 10 минут). */
 export class ModelCatalog {
-  private cache = new Map<string, { at: number; models: string[]; error?: string }>();
+  private cache = new Map<string, { at: number; models: string[]; error?: string; fingerprint?: string }>();
   private readonly ttlMs = 10 * 60 * 1000;
   private inflight = new Map<string, Promise<void>>();
 
@@ -35,8 +37,9 @@ export class ModelCatalog {
     for (const ch of this.cfg.channels) {
       if (!ch.discoverModels || !ch.apiKey || !ch.enabled) continue;
       const c = this.cache.get(ch.id);
-      if (!c || Date.now() - c.at > this.ttlMs) continue;
+      if (!c || c.fingerprint !== JSON.stringify(ch) || Date.now() - c.at > this.ttlMs) continue;
       for (const m of c.models) {
+        if (!matchesGlob(ch.models, m)) continue;
         if (!entries.has(m)) entries.set(m, { id: m, object: "model", created, owned_by: ch.id });
       }
     }
@@ -52,14 +55,14 @@ export class ModelCatalog {
     for (const ch of this.cfg.channels) {
       if (!ch.discoverModels || !ch.apiKey || !ch.enabled) continue;
       const c = this.cache.get(ch.id);
-      if (c && Date.now() - c.at < this.ttlMs) continue;
+      if (c && c.fingerprint === JSON.stringify(ch) && Date.now() - c.at < this.ttlMs) continue;
       if (this.inflight.has(ch.id)) continue;
       const p = (async () => {
         try {
           const models = await providers[ch.type].listModels?.(ch, 15_000) ?? [];
-          this.cache.set(ch.id, { at: Date.now(), models });
+          this.cache.set(ch.id, { at: Date.now(), models, fingerprint: JSON.stringify(ch) });
         } catch (err) {
-          this.cache.set(ch.id, { at: Date.now() - this.ttlMs + 30_000, models: [], error: err instanceof Error ? err.message : String(err) });
+          this.cache.set(ch.id, { at: Date.now() - this.ttlMs + 30_000, models: [], fingerprint: JSON.stringify(ch), error: err instanceof Error ? err.message : String(err) });
         } finally {
           this.inflight.delete(ch.id);
         }
@@ -73,15 +76,17 @@ export class ModelCatalog {
   }
 }
 
-export function registerModelsRoutes(app: FastifyInstance, cfg: AppConfig, catalog: ModelCatalog): void {
-  app.get(`${cfg.server.prefix}/models`, async () => {
+export function registerModelsRoutes(app: FastifyInstance, cfg: AppConfig, catalog: ModelCatalog, accounts?: Accounts): void {
+  app.get(`${cfg.server.prefix}/models`, async (req) => {
     catalog.refresh();
-    return { object: "list", data: catalog.list() };
+    const owner = req.apiKey ? accounts?.keyOwner(req.apiKey.id) : undefined;
+    return { object: "list", data: catalog.list().filter(m => !owner || owner.models.includes(m.id)) };
   });
 
   app.get<{ Params: { id: string } }>(`${cfg.server.prefix}/models/:id`, async (req) => {
     const m = catalog.get(req.params.id);
-    if (!m) throw ApiError.modelNotFound(req.params.id);
+    const owner = req.apiKey ? accounts?.keyOwner(req.apiKey.id) : undefined;
+    if (!m || (owner && !owner.models.includes(m.id))) throw ApiError.modelNotFound(req.params.id);
     return m;
   });
 }

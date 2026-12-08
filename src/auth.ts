@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { Accounts } from "./accounts.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "./config.js";
 import type { Store } from "./db.js";
@@ -20,15 +21,16 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 /** Аутентификация: /v1/* — по пользовательскому ключу, /admin/* — по adminToken. */
-export function registerAuth(app: FastifyInstance, cfg: AppConfig, store: Store): void {
+export function registerAuth(app: FastifyInstance, cfg: AppConfig, store: Store, accounts?: Accounts): void {
   app.addHook("onRequest", async (req, _reply: FastifyReply) => {
-    const url = req.url.split("?")[0];
+    const url = req.routeOptions.url ?? req.url.split("?")[0];
     const isAdmin = url === "/admin" || url.startsWith("/admin/");
     const isApi = cfg.server.prefix === "" ? !isAdmin : url === cfg.server.prefix || url.startsWith(cfg.server.prefix + "/");
 
     if (!isAdmin && !isApi) return; // публичные маршруты (health, /)
 
     const token = bearer(req);
+    if (isAdmin && !token && accounts) { accounts.require(req, "admin"); return; }
     if (!token) {
       throw new ApiError(401, "Missing API key. Send 'Authorization: Bearer <key>'.", "invalid_api_key", "authentication_error");
     }
@@ -42,6 +44,8 @@ export function registerAuth(app: FastifyInstance, cfg: AppConfig, store: Store)
 
     const row = store.getKeyByValue(token);
     if (!row) throw ApiError.unauthorized();
+    const owner = accounts?.keyOwner(row.id);
+    if (owner && (!accounts?.user(owner.user_id) || accounts.user(owner.user_id)?.disabled)) throw ApiError.unauthorized("Account disabled");
     req.apiKey = { id: row.id, name: row.name, key_prefix: row.key_prefix };
   });
 }

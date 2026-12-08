@@ -17,6 +17,7 @@ export interface ChannelConfig {
   type: ChannelType;
   baseUrl: string;
   apiKey: string;
+  geminiApi?: "generateContent" | "interactions";
   /** Glob-шаблоны имён моделей. ["*"] — любые. */
   models: string[];
   /** Меньше = раньше пробуем. По умолчанию 100. */
@@ -112,6 +113,7 @@ export function loadConfig(root: string = process.cwd()): AppConfig {
       type,
       baseUrl,
       apiKey: String(c.apiKey ?? ""),
+      geminiApi: c.geminiApi === "interactions" ? "interactions" : "generateContent",
       models: Array.isArray(c.models) && c.models.length ? (c.models as string[]) : ["*"],
       priority: num(c.priority, 100),
       headers: (c.headers as Record<string, string> | undefined) ?? undefined,

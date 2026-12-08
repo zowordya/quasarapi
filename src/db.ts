@@ -34,6 +34,7 @@ export interface UsageRow {
   cost_usd: number;
   latency_ms: number;
   error: string | null;
+  usage_estimated?: number;
 }
 
 export interface NewKey {
@@ -60,14 +61,34 @@ export function hashKey(key: string): string {
 }
 
 export class Store {
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
+  private readonly encryptionKey: Buffer;
 
   constructor(file: string) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    const configuredKey = process.env.QUASAR_ENCRYPTION_KEY;
+    if (configuredKey && !/^[a-f0-9]{64}$/i.test(configuredKey)) throw new Error("QUASAR_ENCRYPTION_KEY must be 64 hex characters");
+    const keyFile = path.join(path.dirname(file), "quasar.secret");
+    if (configuredKey) this.encryptionKey = Buffer.from(configuredKey, "hex");
+    else if (file === ":memory:") this.encryptionKey = crypto.randomBytes(32);
+    else {
+      if (!fs.existsSync(keyFile)) {
+        const existing = fs.existsSync(file) ? new DatabaseSync(file) : null;
+        let encrypted = false;
+        try { encrypted = !!existing?.prepare("SELECT id FROM channel_settings WHERE settings LIKE 'enc:%' LIMIT 1").get(); } catch {} finally { existing?.close(); }
+        if (encrypted) throw new Error("Missing quasar.secret: restore the encryption key before starting");
+        fs.writeFileSync(keyFile, crypto.randomBytes(32), {mode: 0o600, flag: "wx"});
+      }
+      this.encryptionKey = fs.readFileSync(keyFile);
+      if (this.encryptionKey.length !== 32) throw new Error("Invalid quasar.secret");
+    }
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.migrate();
+    for (const row of this.db.prepare("SELECT id, settings FROM channel_settings").all() as unknown as Array<{id:string;settings:string}>) {
+      if (!row.settings.startsWith("enc:")) this.saveChannelSettings(row.id, row.settings);
+    }
   }
 
   private migrate(): void {
@@ -82,6 +103,8 @@ export class Store {
         disabled INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS channel_settings (id TEXT PRIMARY KEY, settings TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS key_routes (key_id INTEGER PRIMARY KEY, channels TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS usage (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -101,6 +124,32 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
       CREATE INDEX IF NOT EXISTS idx_usage_key ON usage(key_id);
     `);
+    const columns = this.db.prepare("PRAGMA table_info(usage)").all();
+    if (!columns.some(c => c.name === "usage_estimated")) this.db.exec("ALTER TABLE usage ADD COLUMN usage_estimated INTEGER NOT NULL DEFAULT 0");
+  }
+
+  getChannelSettings(): Array<{ id: string; settings: string }> {
+    return (this.db.prepare("SELECT id, settings FROM channel_settings").all() as unknown as Array<{id: string; settings: string}>).map(row => {
+      const [iv, tag, data] = row.settings.slice(4).split(".");
+      const decipher = crypto.createDecipheriv("aes-256-gcm", this.encryptionKey, Buffer.from(iv, "base64"));
+      decipher.setAuthTag(Buffer.from(tag, "base64"));
+      return {id: row.id, settings: Buffer.concat([decipher.update(Buffer.from(data, "base64")), decipher.final()]).toString("utf8")};
+    });
+  }
+  saveChannelSettings(id: string, settings: string): void {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", this.encryptionKey, iv);
+    const data = Buffer.concat([cipher.update(settings, "utf8"), cipher.final()]);
+    settings = "enc:" + [iv, cipher.getAuthTag(), data].map(b => b.toString("base64")).join(".");
+    this.db.prepare("INSERT INTO channel_settings (id, settings) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings").run(id, settings);
+  }
+  getKeyRoutes(id: number): string[] | null {
+    const row = this.db.prepare("SELECT channels FROM key_routes WHERE key_id = ?").get(id) as {channels: string} | undefined;
+    return row ? JSON.parse(row.channels) as string[] : null;
+  }
+  setKeyRoutes(id: number, channels: string[] | null): void {
+    if (channels === null) this.db.prepare("DELETE FROM key_routes WHERE key_id = ?").run(id);
+    else this.db.prepare("INSERT INTO key_routes (key_id, channels) VALUES (?, ?) ON CONFLICT(key_id) DO UPDATE SET channels=excluded.channels").run(id, JSON.stringify(channels));
   }
 
   // ---------------------------------------------------------------- keys
@@ -157,12 +206,12 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO usage (ts, key_id, key_name, model, channel, status, http_status, stream,
-          prompt_tokens, completion_tokens, cost_usd, latency_ms, error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          prompt_tokens, completion_tokens, cost_usd, latency_ms, error, usage_estimated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         Date.now(), u.key_id, u.key_name, u.model, u.channel, u.status, u.http_status, u.stream,
-        u.prompt_tokens, u.completion_tokens, u.cost_usd, u.latency_ms, u.error,
+        u.prompt_tokens, u.completion_tokens, u.cost_usd, u.latency_ms, u.error, u.usage_estimated ?? 0,
       );
     if (u.key_id !== null && u.cost_usd > 0) this.addSpent(u.key_id, u.cost_usd);
   }

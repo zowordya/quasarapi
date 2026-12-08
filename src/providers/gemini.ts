@@ -4,6 +4,8 @@
  * tools / tool_choice / functionCall / functionResponse, стриминг (alt=sse), usage.
  * Ограничения: json_schema упрощённо (responseSchema), аудио не поддерживается.
  */
+import { chatInteractions } from "./gemini-interactions.js";
+import { downloadImage } from "../images.js";
 import { fetchWithTimeout, readBodyText } from "../http.js";
 import { encodeSSE, readSSE, SSE_DONE } from "../sse.js";
 import type { ChatCompletionRequest, ChatMessage, Provider, ProviderRequest, ProviderResult, ToolCall, Usage } from "./types.js";
@@ -44,12 +46,7 @@ async function imagePart(url: string): Promise<GPart | null> {
   if (inline) return { inlineData: { mimeType: inline.mimeType || "image/jpeg", data: inline.data } };
   if (!/^https?:\/\//i.test(url)) return null;
   try {
-    const res = await fetchWithTimeout(url, {}, 30_000);
-    if (!res.ok) return null;
-    const type = res.headers.get("content-type")?.split(";")[0] || "image/jpeg";
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.length > MAX_IMAGE_BYTES) return null;
-    return { inlineData: { mimeType: type, data: Buffer.from(buf).toString("base64") } };
+    return { inlineData: await downloadImage(url, MAX_IMAGE_BYTES) };
   } catch {
     return null;
   }
@@ -314,6 +311,7 @@ function modelsBase(baseUrl: string): string {
 
 export const geminiProvider: Provider = {
   async chat({ channel, model, body, signal, timeoutMs }: ProviderRequest): Promise<ProviderResult> {
+    if (channel.geminiApi === "interactions") return chatInteractions({channel,model,body,signal,timeoutMs});
     const payload = await toGeminiRequest(body, model);
     const base = `${modelsBase(channel.baseUrl)}/models/${encodeURIComponent(model)}`;
     const streaming = !!body.stream;
@@ -356,11 +354,14 @@ export const geminiProvider: Provider = {
   },
 
   async listModels(channel, timeoutMs): Promise<string[]> {
-    const res = await fetchWithTimeout(`${modelsBase(channel.baseUrl)}/models`, { headers: headers(channel) }, timeoutMs);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = (await res.json()) as { models?: Array<{ name: string; supportedGenerationMethods?: string[] }> };
-    return (json.models ?? [])
-      .filter((m) => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes("generateContent"))
-      .map((m) => m.name.replace(/^models\//, ""));
+    const ids:string[]=[];let token='';const started=Date.now();
+    for(let page=0;page<50;page++){
+      const url=new URL(`${modelsBase(channel.baseUrl)}/models`);url.searchParams.set('pageSize','1000');if(token)url.searchParams.set('pageToken',token);
+      const remaining=timeoutMs-(Date.now()-started);if(remaining<=0)throw Error('timeout');
+      const res=await fetchWithTimeout(url.toString(),{headers:headers(channel),redirect:'error'},remaining);if(!res.ok)throw Error('HTTP '+res.status);
+      const json=await res.json() as {models?:Array<{name:string;supportedGenerationMethods?:string[]}>;nextPageToken?:string};if(!Array.isArray(json.models))throw Error('Invalid model list');
+      ids.push(...json.models.filter(m=>!m.supportedGenerationMethods||m.supportedGenerationMethods.includes('generateContent')).map(m=>m.name.replace(/^models\//,'')));if(ids.length>5000)throw Error('Model list too large');
+      if(!json.nextPageToken)return ids;if(json.nextPageToken===token)throw Error('Invalid cursor');token=json.nextPageToken;
+    }throw Error('Model list too large');
   },
 };
